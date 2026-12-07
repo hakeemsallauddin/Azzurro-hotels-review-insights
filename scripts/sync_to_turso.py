@@ -81,6 +81,23 @@ def dec(cell):
     return cell["value"]
 
 
+def _post_json(url, body, timeout):
+    """POST JSON to the Turso HTTP API. Prefer `requests`: plain urllib's
+    POST through this VM's egress proxy gets its connection dropped by
+    Turso's edge (RemoteDisconnected, reproduced 2026-12-07), while
+    requests and curl succeed. Falls back to urllib where requests
+    is unavailable."""
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+    try:
+        import requests
+    except ImportError:
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+        return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+    resp = requests.post(url, json=body, headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
+
+
 def pipeline(statements):
     body = {
         "requests": [
@@ -89,12 +106,7 @@ def pipeline(statements):
         ]
         + [{"type": "close"}]
     }
-    req = urllib.request.Request(
-        BASE + "/v2/pipeline",
-        data=json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
-    )
-    payload = json.loads(urllib.request.urlopen(req, timeout=300).read())
+    payload = _post_json(BASE + "/v2/pipeline", body, timeout=300)
     out = []
     for item in payload["results"]:
         if item["type"] == "error":
