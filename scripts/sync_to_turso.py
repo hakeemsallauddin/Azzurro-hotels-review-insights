@@ -28,6 +28,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -81,21 +82,89 @@ def dec(cell):
     return cell["value"]
 
 
+def _post_json_curl(url, payload, headers, timeout):
+    """POST JSON via a curl subprocess.
+
+    The bearer token travels in a curl config fed on stdin, so it never
+    appears in argv or on disk; the body goes in a temp file the config
+    references. Returns the parsed JSON response; raises on curl failure
+    or a non-2xx HTTP status.
+    """
+    import subprocess
+    import tempfile
+
+    body_file = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    try:
+        body_file.write(payload)
+        body_file.close()
+        config = "\n".join(
+            [f'url = "{url}"']
+            + [f'header = "{k}: {v}"' for k, v in headers.items()]
+            + [
+                f'data-binary = "@{body_file.name}"',
+                f"max-time = {int(timeout)}",
+                'write-out = "\\n%{http_code}"',
+            ]
+        )
+        proc = subprocess.run(
+            ["curl", "-sS", "-K", "-"],
+            input=config.encode(),
+            capture_output=True,
+            timeout=timeout + 30,
+        )
+        out = proc.stdout.decode("utf-8", "replace")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "curl failed (rc=%d): %s"
+                % (proc.returncode, proc.stderr.decode("utf-8", "replace")[:200])
+            )
+        body_text, _, code = out.rpartition("\n")
+        if not code.startswith("2"):
+            raise RuntimeError(f"curl HTTP {code}: {body_text[:200]}")
+        return json.loads(body_text)
+    finally:
+        os.unlink(body_file.name)
+
+
 def _post_json(url, body, timeout):
-    """POST JSON to the Turso HTTP API. Prefer `requests`: plain urllib's
-    POST through this VM's egress proxy gets its connection dropped by
-    Turso's edge (RemoteDisconnected, reproduced 2026-12-07), while
-    requests and curl succeed. Falls back to urllib where requests
-    is unavailable."""
+    """POST JSON to the Turso HTTP API.
+
+    Transport chain, learned the hard way through this VM's egress proxy:
+    - 2026-12-07: plain urllib POSTs get their connection dropped by
+      Turso's edge (RemoteDisconnected); requests and curl succeed.
+    - 2026-12-09: requests POSTs fail the same way at proxy CONNECT
+      (RemoteDisconnected, two consecutive attempts) while curl succeeds.
+    The failure moves between transports, so no single one is trusted:
+    prefer requests (one retry on connection errors), fall back to curl,
+    and only then to urllib. An HTTP error status is a real answer from
+    Turso, not a transport failure, so it is raised immediately instead
+    of retried through the other transports.
+    """
     headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+    payload = json.dumps(body)
     try:
         import requests
     except ImportError:
-        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
-        return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
-    resp = requests.post(url, json=body, headers=headers, timeout=timeout)
-    resp.raise_for_status()
-    return resp.json()
+        requests = None
+    if requests is not None:
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, data=payload, headers=headers, timeout=timeout)
+                resp.raise_for_status()
+                return resp.json()
+            except requests.exceptions.HTTPError:
+                raise
+            except requests.exceptions.RequestException:
+                if attempt == 0:
+                    time.sleep(2)
+                    continue
+                break
+    try:
+        return _post_json_curl(url, payload, headers, timeout)
+    except Exception:
+        pass
+    req = urllib.request.Request(url, data=payload.encode(), headers=headers)
+    return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
 
 
 def pipeline(statements):
